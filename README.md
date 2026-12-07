@@ -38,8 +38,9 @@ small tweak.
 
 1. Sync the local repo registry against GitHub's actual repo list (adds any
    AutoScout-generated repo not yet tracked, drops any deleted).
-2. Pick the ONE repo most overdue for review — never-reviewed repos first
-   (oldest created), then oldest-last-reviewed.
+2. Pick the ONE repo most overdue for review — never-touched repos first
+   (oldest created), then oldest-last-touched (a completed review or a
+   recorded failed attempt both count as a touch).
 3. Fetch that repo's current files (capped to fit the model's token budget).
 4. Research signals specific to that repo's problem — targeted Hacker News
    and GitHub searches (free, no Groq tokens spent) — so the model isn't
@@ -53,8 +54,9 @@ small tweak.
 
 ## Setup
 
-This repo needs two secrets (add via Settings → Secrets and variables →
-Actions → New repository secret — never paste them anywhere else):
+This repo needs two secrets, plus one optional (add via Settings → Secrets
+and variables → Actions → New repository secret — never paste them anywhere
+else):
 
 - `SCOUT_PAT` — a GitHub PAT with `repo` scope (same one AutoScout-Lab uses)
 - `GROQ_API_KEY` — a free key from [console.groq.com](https://console.groq.com)

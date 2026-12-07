@@ -8,9 +8,16 @@ on:
 permissions:
   contents: write   # commit the registry update back to this repo
 
+# Never let a scheduled run and a manual dispatch overlap — two concurrent
+# passes could pick the same repo and race on its main branch.
+concurrency:
+  group: autoscout-advance
+  cancel-in-progress: false
+
 jobs:
   advance:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
