@@ -82,9 +82,19 @@ Respond with ONLY a JSON object: {{"quality_score": <1-10 integer>, \
 """
 
 
+PROMPT_DUMP_EXCLUDE_PREFIXES = ("research/", "eval/")
+PROMPT_DUMP_EXCLUDE_FILES = ("ADVANCEMENT_LOG.md", "RESEARCH.md")
+
+
 def build_propose_prompt(entry: dict, files: dict[str, str]) -> str:
+    # Same exclusion as the advancement/research prompts: this runs on a
+    # repo's FIRST eval-harness pass, when research/ artifacts and a grown
+    # ADVANCEMENT_LOG from earlier passes may already be present and would
+    # crowd out the real source (and push the 8K-TPM request over budget).
     dump = "\n\n".join(f"----- FILE: {path} -----\n{content}"
-                       for path, content in files.items())
+                       for path, content in files.items()
+                       if not path.startswith(PROMPT_DUMP_EXCLUDE_PREFIXES)
+                       and path not in PROMPT_DUMP_EXCLUDE_FILES)
     return PROPOSE_TEMPLATE.format(
         full_name=entry["full_name"], topic=entry.get("topic", entry["name"]),
         file_dump=dump)

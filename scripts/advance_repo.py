@@ -4,22 +4,23 @@
 Each run picks the ONE repo most overdue for review, researches what's
 currently happening around that repo's SPECIFIC problem (targeted HN +
 GitHub searches — free, no Groq tokens spent), and asks Groq's
-llama-3.3-70b-versatile to combine that research with its own knowledge to
+openai/gpt-oss-120b to combine that research with its own knowledge to
 propose and directly implement ONE substantial advancement. Commits straight
 to the repo's main and logs it in that repo's own ADVANCEMENT_LOG.md.
 
-Runs daily — this engine only needs ONE call/day, so even the 70B model's
-lower 1,000-requests/day quota (vs. the 8B model's 14,400) is 1,000x more
-than needed. What actually matters at this cadence is per-call token budget
-(12,000 TPM here, 2x the 8B model's 6,000) and code judgment quality — a
-first live run on the 8B model produced a real regression (a working Gemini
-API call replaced with a hardcoded stub) and a fabricated log entry, so the
-70B model was chosen specifically to reduce that risk.
+Runs daily. The model is a reasoning model on a free-tier 8K-TPM budget, so
+the context caps below are deliberately tight and reasoning_effort is pinned
+low (see groq_common.py). Before pushing, candidate files run through a
+sandboxed runtime check (verify.py) — not just "does it parse" but "does it
+actually run" — with up to 2 model-driven fix attempts if it doesn't. A pass
+still broken after retries aborts without pushing rather than degrading a
+working repo.
 
-Before pushing, candidate files run through a sandboxed runtime check
-(verify.py) — not just "does it parse" but "does it actually run" — with up
-to 2 model-driven fix attempts if it doesn't. A pass still broken after
-retries aborts without pushing rather than degrading a working repo.
+A failed pass is recorded in the registry (last_attempt / consecutive_failures)
+so ONE persistently-failing repo can't stall the whole fleet — the next run
+moves on and the repo is retried after the rest of the rotation. Without
+this, a single bad repo (or a retired model) blocks every subsequent run
+forever, which is exactly how the daily workflow died in Aug 2026.
 """
 
 import base64
@@ -38,7 +39,7 @@ from pathlib import Path
 import eval_harness
 from digest import update_section
 from groq_common import MODEL, broken_python_files, call_groq, parse_sections
-from registry import load_registry, pick_due_repo, save_registry, sync_registry
+from registry import pick_due_repo, save_registry, sync_registry
 from research import RESEARCH_LOG, run_research_stage
 from verify import verify_python_repo
 
@@ -63,13 +64,24 @@ No markdown fences inside file content. Be concise.
 """
 
 GITHUB_API = "https://api.github.com"
-MAX_OUTPUT_TOKENS = 2000       # leaves ~10000 TPM headroom for input on a 12K TPM model
+# gpt-oss-120b's free tier is 8K TPM *per request* (input + output + any
+# reasoning tokens). These caps keep one call comfortably under that: ~12K
+# chars of file content ≈ 3K tokens, plus system/template/research ≈ 1.5K,
+# plus the output budget below.
+MAX_OUTPUT_TOKENS = 2500
 
-MAX_FILES_READ = 20
+MAX_FILES_READ = 12
 MAX_FILE_BYTES = 6_000
-MAX_CONTEXT_CHARS = 20_000     # ≈ well under the remaining TPM budget once tokenized
+MAX_CONTEXT_CHARS = 12_000
+# Engine-managed logs are fetched separately (see fetch_repo_context) under
+# this larger cap, so a long ADVANCEMENT_LOG can never be dropped from the
+# context — sanitize_log() needs the real prior history to avoid silently
+# truncating it.
+MAX_LOG_BYTES = 40_000
 
 ADVANCEMENT_LOG = "ADVANCEMENT_LOG.md"
+# Files this engine writes itself and reads back as ground truth.
+ENGINE_LOGS = (ADVANCEMENT_LOG, RESEARCH_LOG)
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
 SKIP_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".lock")
 # research.py's benchmark scripts and eval_harness.py's frozen harness are
@@ -81,6 +93,21 @@ SKIP_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".lock"
 # large") without adding anything the model needs for its actual decision.
 PROMPT_DUMP_EXCLUDE_PREFIXES = ("research/", "eval/")
 USER_AGENT = "AutoScout-Engine (github.com/sathiya-22/AutoScout-Engine)"
+
+
+class PassAborted(Exception):
+    """Raised when this pass can't complete. main() records the attempt so a
+    single persistently-failing repo can't stall the whole daily rotation."""
+
+
+def _abort(msg: str) -> None:
+    raise PassAborted(msg)
+
+
+def _redact_token(text: str, token: str) -> str:
+    """Keep the PAT out of exception messages / logs — the clone URL embeds
+    it, and a CalledProcessError prints its command line."""
+    return text.replace(token, "***") if token else text
 
 
 # ── GitHub helpers ───────────────────────────────────────────────────────────
@@ -105,17 +132,40 @@ def get_authenticated_user(token: str) -> str:
     return _gh("GET", "/user", token)["login"]
 
 
+def _fetch_blob(full_name: str, sha: str, token: str) -> str | None:
+    blob = _gh("GET", f"/repos/{full_name}/git/blobs/{sha}", token)
+    if not blob:
+        return None
+    try:
+        return base64.b64decode(blob["content"]).decode("utf-8")
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
 def fetch_repo_context(full_name: str, token: str) -> dict[str, str] | None:
     tree = _gh("GET", f"/repos/{full_name}/git/trees/main?recursive=1", token)
     if not tree:
         return None
+    items = tree.get("tree", [])
+    log_items = [i for i in items
+                 if i["type"] == "blob" and i["path"] in ENGINE_LOGS]
     files: dict[str, str] = {}
     total = 0
-    for item in tree.get("tree", []):
+    for item in items:
         if item["type"] != "blob":
             continue
         path = item["path"]
         if any(part in SKIP_DIRS for part in path.split("/")):
+            continue
+        # research/*.py are this engine's own benchmark scripts. Nothing
+        # reads them back (the research stage proposes a fresh one each pass),
+        # but they accumulate and — since the tree is walked in path order —
+        # could crowd main.py out of the file/char budget on a mature repo.
+        if path.startswith("research/"):
+            continue
+        # Engine-managed logs are fetched separately below under a larger
+        # cap, so a long ADVANCEMENT_LOG is never dropped from the context.
+        if path in ENGINE_LOGS:
             continue
         if path.endswith(SKIP_EXTS):
             continue
@@ -123,15 +173,18 @@ def fetch_repo_context(full_name: str, token: str) -> dict[str, str] | None:
             continue
         if len(files) >= MAX_FILES_READ or total >= MAX_CONTEXT_CHARS:
             break
-        blob = _gh("GET", f"/repos/{full_name}/git/blobs/{item['sha']}", token)
-        if not blob:
-            continue
-        try:
-            content = base64.b64decode(blob["content"]).decode("utf-8")
-        except (UnicodeDecodeError, ValueError):
+        content = _fetch_blob(full_name, item["sha"], token)
+        if content is None:
             continue
         files[path] = content
         total += len(content)
+
+    for item in log_items:
+        if item.get("size", 0) > MAX_LOG_BYTES:
+            continue
+        content = _fetch_blob(full_name, item["sha"], token)
+        if content is not None:
+            files[item["path"]] = content
     return files
 
 
@@ -282,13 +335,30 @@ No markdown fences inside file content. Be concise.
 """
 
 
+def _trim_log_for_prompt(log: str, max_lines: int = 40) -> str:
+    """Bound the log's share of the prompt. sanitize_log() still receives the
+    FULL log (it's the ground truth for preserving history); the model only
+    needs the recent tail to avoid repeating the last change."""
+    lines = log.splitlines()
+    if len(lines) <= max_lines:
+        return log
+    omitted = len(lines) - max_lines
+    return ("\n".join(lines[-max_lines:])
+            + f"\n(... {omitted} earlier line(s) omitted here; the full history "
+              f"is preserved in the log itself ...)")
+
+
 def build_prompt(entry: dict, files: dict[str, str], research: list[dict]) -> str:
-    advancement_log = files.get(ADVANCEMENT_LOG,
-                                "(none yet — this is truly the first advancement "
-                                "pass; do not invent any earlier entries.)")
+    advancement_log = files.get(ADVANCEMENT_LOG, "")
+    if not advancement_log:
+        advancement_log = ("(none yet — this is truly the first advancement "
+                           "pass; do not invent any earlier entries.)")
+    else:
+        advancement_log = _trim_log_for_prompt(advancement_log)
     dump = "\n\n".join(f"----- FILE: {path} -----\n{content}"
                        for path, content in files.items()
-                       if not path.startswith(PROMPT_DUMP_EXCLUDE_PREFIXES))
+                       if not path.startswith(PROMPT_DUMP_EXCLUDE_PREFIXES)
+                       and path not in ENGINE_LOGS)
     research_text = "\n".join(f"- [{s['source']}, score {s['score']}] {s['title']} ({s['url']})"
                               for s in research) or "(no strong external signals found)"
     return ADVANCE_TEMPLATE.format(
@@ -339,7 +409,8 @@ def verify_with_retries(api_key: str, base_files: dict[str, str],
         if attempt == MAX_VERIFY_RETRIES + 1:
             return None, result["reason"]
 
-        dump = "\n\n".join(f"----- FILE: {p} -----\n{c}" for p, c in merged.items())
+        dump = "\n\n".join(f"----- FILE: {p} -----\n{c}" for p, c in merged.items()
+                          if p not in ENGINE_LOGS)
         try:
             raw = call_groq(api_key, FIX_TEMPLATE.format(error=result["reason"], file_dump=dump),
                             SYSTEM_PROMPT, max_tokens=MAX_OUTPUT_TOKENS)
@@ -372,22 +443,28 @@ def push_advancement(full_name: str, files: dict[str, str], token: str,
         def run(*args: str) -> None:
             subprocess.run(args, cwd=repo_dir, check=True)
 
-        subprocess.run(["git", "clone", "--depth", "1", "-q", authed_url, str(repo_dir)],
-                       check=True)
-        run("git", "config", "user.name", "AutoScout Engine")
-        run("git", "config", "user.email", "autoscout-engine@users.noreply.github.com")
+        try:
+            subprocess.run(["git", "clone", "--depth", "1", "-q", authed_url,
+                            str(repo_dir)], check=True)
+            run("git", "config", "user.name", "AutoScout Engine")
+            run("git", "config", "user.email",
+                "autoscout-engine@users.noreply.github.com")
 
-        for filename, content in files.items():
-            target = repo_dir / filename
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content + "\n", encoding="utf-8")
-            print(f"  wrote {filename}  ({len(content):,} chars)")
+            for filename, content in files.items():
+                target = repo_dir / filename
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content + "\n", encoding="utf-8")
+                print(f"  wrote {filename}  ({len(content):,} chars)")
 
-        run("git", "add", "-A")
-        run("git", "commit", "-q", "-m",
-           f"feat(autoscout-engine): advancement pass {pass_num} — {summary} "
-           f"(powered by {MODEL})")
-        run("git", "push", "-q")
+            run("git", "add", "-A")
+            run("git", "commit", "-q", "-m",
+               f"feat(autoscout-engine): advancement pass {pass_num} — {summary} "
+               f"(powered by {MODEL})")
+            run("git", "push", "-q")
+        except subprocess.CalledProcessError as e:
+            # The clone URL embeds the PAT; never let it reach logs.
+            e.cmd = _redact_token(str(e.cmd), token)
+            raise
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -424,115 +501,123 @@ def main() -> None:
     print(f"Due repo   : {full_name}  (pass {pass_num}, "
          f"last reviewed: {entry.get('last_reviewed') or 'never'})")
 
-    files = fetch_repo_context(full_name, gh_token)
-    if files is None:
-        print(f"WARN: {full_name} has no 'main' branch content — "
-             "dropping from registry.", file=sys.stderr)
-        registry = [e for e in registry if e["full_name"] != full_name]
-        save_registry(registry)
-        return
+    try:
+        files = fetch_repo_context(full_name, gh_token)
+        if files is None:
+            print(f"WARN: {full_name} has no 'main' branch content — "
+                 "dropping from registry.", file=sys.stderr)
+            registry = [e for e in registry if e["full_name"] != full_name]
+            save_registry(registry)
+            return
 
-    research = research_topic(entry.get("topic", entry["name"]), gh_token)
-    print(f"Research   : {len(research)} signal(s) for '{entry.get('topic')}'")
+        research = research_topic(entry.get("topic", entry["name"]), gh_token)
+        print(f"Research   : {len(research)} signal(s) for '{entry.get('topic')}'")
 
-    original_files = files  # pre-pass snapshot — the freeze-check baseline
-    old_log = files.get(ADVANCEMENT_LOG, "")
+        original_files = files  # pre-pass snapshot — the freeze-check baseline
+        old_log = files.get(ADVANCEMENT_LOG, "")
 
-    before_score = None
-    harness_files: dict[str, str] = {}
-    if research_key and eval_harness.EVAL_SCRIPT not in files:
-        harness_files = eval_harness.propose_eval_harness(
-            call_groq, research_key, entry, files) or {}
-        if harness_files:
-            files = {**files, **harness_files}
+        before_score = None
+        harness_files: dict[str, str] = {}
+        if research_key and eval_harness.EVAL_SCRIPT not in files:
+            harness_files = eval_harness.propose_eval_harness(
+                call_groq, research_key, entry, files) or {}
+            if harness_files:
+                files = {**files, **harness_files}
+                before_score = eval_harness.run_eval(files)
+                print(f"  eval harness: created ({eval_harness.EVAL_DATASET}, "
+                     f"{eval_harness.EVAL_SCRIPT}) — baseline score {before_score}")
+        elif eval_harness.EVAL_SCRIPT in files:
             before_score = eval_harness.run_eval(files)
-            print(f"  eval harness: created ({eval_harness.EVAL_DATASET}, "
-                 f"{eval_harness.EVAL_SCRIPT}) — baseline score {before_score}")
-    elif eval_harness.EVAL_SCRIPT in files:
-        before_score = eval_harness.run_eval(files)
-        print(f"  eval harness: baseline score {before_score}")
+            print(f"  eval harness: baseline score {before_score}")
 
-    prompt = build_prompt(entry, files, research)
+        prompt = build_prompt(entry, files, research)
 
-    try:
-        raw = call_groq(groq_key, prompt, SYSTEM_PROMPT, max_tokens=MAX_OUTPUT_TOKENS)
-    except RuntimeError as e:
-        print(f"ERROR: {e} — leaving registry untouched for a retry next cycle.",
-             file=sys.stderr)
-        sys.exit(1)
+        try:
+            raw = call_groq(groq_key, prompt, SYSTEM_PROMPT,
+                            max_tokens=MAX_OUTPUT_TOKENS)
+        except RuntimeError as e:
+            _abort(f"{e} — leaving registry untouched for a retry next cycle.")
 
-    edited = parse_sections(raw)
-    if not edited:
-        print("ERROR: no sections found in model response — retry next cycle.",
-             file=sys.stderr)
-        print(raw[:1000], file=sys.stderr)
-        sys.exit(1)
-    edited = eval_harness.freeze_eval_files(edited, original_files)
+        edited = parse_sections(raw)
+        if not edited:
+            print(raw[:1000], file=sys.stderr)
+            _abort("no sections found in model response.")
+        edited = eval_harness.freeze_eval_files(edited, original_files)
 
-    verified, reason = verify_with_retries(groq_key, files, edited)
-    if verified is None:
-        # Pushing broken code would degrade a working repo — abort and let
-        # the next cycle retry from a clean slate.
-        print(f"ERROR: still broken after {MAX_VERIFY_RETRIES} fix attempt(s) "
-             f"({reason}) — aborting this pass without pushing.", file=sys.stderr)
-        sys.exit(1)
-    edited = verified
-    edited.update(harness_files)  # always push a newly-created harness this pass
+        verified, reason = verify_with_retries(groq_key, files, edited)
+        if verified is None:
+            # Pushing broken code would degrade a working repo — abort; the
+            # attempt is still recorded so one bad repo can't stall the fleet.
+            _abort(f"still broken after {MAX_VERIFY_RETRIES} fix attempt(s) "
+                   f"({reason}) — not pushing.")
+        edited = verified
+        edited.update(harness_files)  # always push a newly-created harness this pass
 
-    after_score = eval_harness.run_eval({**files, **edited}) if before_score is not None else None
-    if eval_harness.is_regression(before_score, after_score):
-        print(f"ERROR: eval score regressed ({before_score} -> {after_score}) — "
-             "aborting this pass without pushing.", file=sys.stderr)
-        sys.exit(1)
+        after_score = (eval_harness.run_eval({**files, **edited})
+                       if before_score is not None else None)
+        if eval_harness.is_regression(before_score, after_score):
+            _abort(f"eval score regressed ({before_score} -> {after_score}) — "
+                   f"not pushing.")
 
-    today = date.today().isoformat()
-    model_log = edited.get(ADVANCEMENT_LOG, "")
-    new_log = sanitize_log(old_log, model_log, today) if model_log else old_log
-    if new_log == old_log:
-        # model gave no usable dated line — fall back to a generic one so
-        # the log still records that a pass happened
-        new_log = (old_log.rstrip("\n") + "\n" if old_log.strip() else "") + \
-                 f"- {today}: advancement pass {pass_num} (see commit for details)"
-    edited[ADVANCEMENT_LOG] = new_log
+        today = date.today().isoformat()
+        model_log = edited.get(ADVANCEMENT_LOG, "")
+        new_log = sanitize_log(old_log, model_log, today) if model_log else old_log
+        if new_log == old_log:
+            # model gave no usable dated line — fall back to a generic one so
+            # the log still records that a pass happened
+            new_log = (old_log.rstrip("\n") + "\n" if old_log.strip() else "") + \
+                     f"- {today}: advancement pass {pass_num} (see commit for details)"
+        edited[ADVANCEMENT_LOG] = new_log
 
-    summary = commit_summary(old_log, new_log)
+        summary = commit_summary(old_log, new_log)
 
-    old_research_log = files.get(RESEARCH_LOG, "")
-    if research_key:
-        research_files, research_entry = run_research_stage(
-            call_groq, research_key, entry, {**files, **edited}, old_research_log,
-            today, pass_num)
-        if research_entry:
-            edited[RESEARCH_LOG] = (old_research_log.rstrip("\n") + "\n\n"
-                                    if old_research_log.strip() else "") + research_entry
-            edited.update(research_files)
-            summary += " + research"
-            print(f"  research  : {research_entry.splitlines()[1]}")
-
-    if before_score is not None:
-        old_scores_log = files.get(eval_harness.EVAL_SCORES_LOG, "")
-        judge = None
+        old_research_log = files.get(RESEARCH_LOG, "")
         if research_key:
-            diff_summary = "\n\n".join(
-                f"--- {p} ---\n{c[:800]}" for p, c in edited.items()
-                if p not in (eval_harness.EVAL_DATASET, eval_harness.EVAL_SCRIPT,
-                            eval_harness.EVAL_SCORES_LOG))
-            judge = eval_harness.judge_score(call_groq, research_key,
-                                             diff_summary, before_score, after_score)
-        edited[eval_harness.EVAL_SCORES_LOG] = eval_harness.append_score_log(
-            old_scores_log, today, pass_num, after_score, judge)
-        summary += " + eval"
-        print(f"  eval score : {before_score} -> {after_score}  (judge: {judge})")
+            research_files, research_entry = run_research_stage(
+                call_groq, research_key, entry, {**files, **edited}, old_research_log,
+                today, pass_num)
+            if research_entry:
+                edited[RESEARCH_LOG] = (old_research_log.rstrip("\n") + "\n\n"
+                                        if old_research_log.strip() else "") + research_entry
+                edited.update(research_files)
+                summary += " + research"
+                print(f"  research  : {research_entry.splitlines()[1]}")
 
-    try:
-        push_advancement(full_name, edited, gh_token, pass_num, summary)
-    except subprocess.CalledProcessError as e:
-        print(f"ERROR: failed to push to {full_name}: {e} — "
-             "leaving registry untouched for a retry next cycle.", file=sys.stderr)
+        if before_score is not None:
+            old_scores_log = files.get(eval_harness.EVAL_SCORES_LOG, "")
+            judge = None
+            if research_key:
+                diff_summary = "\n\n".join(
+                    f"--- {p} ---\n{c[:800]}" for p, c in edited.items()
+                    if p not in (eval_harness.EVAL_DATASET, eval_harness.EVAL_SCRIPT,
+                                eval_harness.EVAL_SCORES_LOG))
+                judge = eval_harness.judge_score(call_groq, research_key,
+                                                 diff_summary, before_score, after_score)
+            edited[eval_harness.EVAL_SCORES_LOG] = eval_harness.append_score_log(
+                old_scores_log, today, pass_num, after_score, judge)
+            summary += " + eval"
+            print(f"  eval score : {before_score} -> {after_score}  (judge: {judge})")
+
+        try:
+            push_advancement(full_name, edited, gh_token, pass_num, summary)
+        except subprocess.CalledProcessError as e:
+            _abort(f"failed to push to {full_name}: {e}")
+    except PassAborted as e:
+        # Record the attempt so ONE bad repo can't stall the whole fleet: the
+        # next run moves on, and this repo is retried after the rest rotate.
+        entry["last_attempt"] = date.today().isoformat()
+        entry["consecutive_failures"] = entry.get("consecutive_failures", 0) + 1
+        save_registry(registry)
+        print(f"ERROR: {e}", file=sys.stderr)
+        print(f"  {full_name} marked attempted "
+              f"({entry['consecutive_failures']} consecutive failure(s)); "
+              f"the rotation moves on.", file=sys.stderr)
         sys.exit(1)
 
     entry["advancement_passes"] = pass_num
     entry["last_reviewed"] = date.today().isoformat()
+    entry["last_attempt"] = date.today().isoformat()
+    entry["consecutive_failures"] = 0
     save_registry(registry)
 
     update_section(gh_token, "advance",

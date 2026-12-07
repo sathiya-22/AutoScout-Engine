@@ -85,6 +85,8 @@ def sync_registry(owner: str, token: str) -> list[dict]:
                     "topic": r["name"].rsplit("-", 3)[0].replace("-", " "),
                     "advancement_passes": 0,
                     "last_reviewed": None,
+                    "last_attempt": None,
+                    "consecutive_failures": 0,
                 }
             # Refreshed on every sync — outside interest is the liveliness
             # signal the tiered rotation prioritizes by.
@@ -92,6 +94,12 @@ def sync_registry(owner: str, token: str) -> list[dict]:
         if len(repos) < 100:
             break
         page += 1
+
+    # Backfill the failure-rotation fields onto entries written before they
+    # existed, so every registry row has the same shape.
+    for e in entries.values():
+        e.setdefault("last_attempt", None)
+        e.setdefault("consecutive_failures", 0)
 
     pruned = [e for full_name, e in entries.items() if full_name in live_full_names]
     save_registry(pruned)
@@ -119,8 +127,14 @@ def is_active(entry: dict, today: date | None = None) -> bool:
 def pick_due_repo(registry: list[dict], today: date | None = None) -> dict | None:
     """Tiered rotation: active repos (starred or young) rotate freely;
     dormant ones only become eligible after DORMANT_REVISIT_DAYS untouched.
-    Within the eligible pool: never-reviewed first (oldest created), then
-    oldest-last-reviewed — same ordering as before the tiers existed."""
+    Within the eligible pool: never-touched first (oldest created), then
+    oldest-last-touched.
+
+    "Touched" means the most recent of a successful review OR a recorded
+    failed attempt. A repo whose pass aborted is marked attempted (see
+    advance_repo.main) so one persistently-failing repo moves to the back of
+    the queue instead of being retried forever and stalling the whole fleet.
+    """
     if not registry:
         return None
     today = today or date.today()
@@ -134,5 +148,6 @@ def pick_due_repo(registry: list[dict], today: date | None = None) -> dict | Non
                 if is_active(e, today) or days_since_visit(e) >= DORMANT_REVISIT_DAYS]
     pool = eligible or registry  # never stall the daily pass entirely
     return sorted(pool,
-                  key=lambda r: (r.get("last_reviewed") or "0000-00-00",
+                  key=lambda r: (r.get("last_attempt") or r.get("last_reviewed")
+                                 or "0000-00-00",
                                  r.get("created", "9999-99-99")))[0]

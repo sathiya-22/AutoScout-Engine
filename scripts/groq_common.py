@@ -2,11 +2,17 @@
 """Shared helpers for AutoScout-Engine: Groq call wrapper + file-section
 parsing (same '=== path ===' convention AutoScout-Lab uses).
 
-Model: llama-3.3-70b-versatile. This engine only makes ONE call per day, so
-the small model's 14,400-requests/day headroom was never actually useful —
-even the 70B model's 1,000 requests/day is 1,000x more than we need. What
-actually matters at one call/day is per-call token budget (12,000 TPM here,
-2x the 8B model's 6,000) and raw code judgment, and the 70B model wins both.
+Model: openai/gpt-oss-120b. The previous model, llama-3.3-70b-versatile, was
+shut down by Groq for free/developer-tier keys on 2026-08-16 — every
+scheduled run after that failed fast with a model error until GitHub
+auto-disabled the workflow. gpt-oss-120b is Groq's recommended replacement
+and is available on the free tier. It is a reasoning model, so reasoning_effort
+is pinned low to keep reasoning tokens from crowding out the code the engine
+asked for, and the non-deprecated max_completion_tokens parameter is used.
+
+Free-tier budget for this model: 8K TPM, 1K RPD, 30 RPM. That TPM is *lower*
+than the retired model's 12K, so the prompt/context caps in advance_repo.py
+are deliberately tight — one request's input+output must stay under ~8K tokens.
 """
 
 import json
@@ -17,7 +23,11 @@ import urllib.error
 import urllib.request
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "openai/gpt-oss-120b"
+# gpt-oss reasons by default; "low" keeps reasoning tokens from eating the
+# output budget the actual code has to fit into.
+REASONING_EFFORT = "low"
+_REASONING_MODEL_PREFIXES = ("openai/gpt-oss", "qwen/")
 MAX_RETRIES = 2
 RETRY_BASE_SEC = 20  # back-off: 20s, 40s
 
@@ -62,6 +72,8 @@ def _is_transient(err: str) -> bool:
     # a single request permanently too big for the model. A short wait
     # clears it, same as a 429; real "request too large" 413s from one
     # oversized payload don't mention TPM and fall through to non-transient.
+    # (gpt-oss-120b's free-tier TPM is only 8K, so this window matters more
+    # than it did on the retired 12K model.)
     if "413" in err and "tokens per minute" in err.lower():
         return True
     keywords = ("429", "503", "rate limit", "overloaded", "unavailable", "retry")
@@ -70,15 +82,20 @@ def _is_transient(err: str) -> bool:
 
 def call_groq(api_key: str, prompt: str, system: str, max_tokens: int) -> str:
     """One prompt -> response text via Groq's OpenAI-compatible endpoint."""
-    body = json.dumps({
+    payload = {
         "model": MODEL,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ],
-        "max_tokens": max_tokens,
+        # max_tokens is deprecated in Groq's API; max_completion_tokens is
+        # the current parameter (and the only one gpt-oss documents).
+        "max_completion_tokens": max_tokens,
         "temperature": 0.5,
-    }).encode()
+    }
+    if MODEL.startswith(_REASONING_MODEL_PREFIXES):
+        payload["reasoning_effort"] = REASONING_EFFORT
+    body = json.dumps(payload).encode()
 
     for attempt in range(1, MAX_RETRIES + 1):
         req = urllib.request.Request(GROQ_API_URL, data=body, method="POST")
