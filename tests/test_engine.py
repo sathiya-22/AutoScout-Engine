@@ -7,8 +7,12 @@ generated code in a sandbox (that's the point of the module under test).
 Run: python3 -m unittest discover tests -v
 """
 
+import base64
+import contextlib
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -18,10 +22,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
 import advance_repo  # noqa: E402 — imported as a module so call_groq can be patched
 from advance_repo import (build_prompt, commit_summary,  # noqa: E402
                           research_keywords, sanitize_log)
-from eval_harness import (append_score_log, freeze_eval_files,  # noqa: E402
-                          is_regression, judge_score, parse_harness_proposal,
-                          run_eval)
-from groq_common import _is_transient, broken_python_files, parse_sections  # noqa: E402
+from eval_harness import (append_score_log,  # noqa: E402
+                          build_propose_prompt as build_eval_propose_prompt,
+                          freeze_eval_files, is_regression, judge_score,
+                          parse_harness_proposal, run_eval)
+from groq_common import (MODEL, _is_transient, broken_python_files,  # noqa: E402
+                         call_groq, parse_sections)
 from registry import pick_due_repo  # noqa: E402
 from research import (build_propose_prompt, extract_result,  # noqa: E402
                       parse_research_proposal, run_research_stage,
@@ -295,10 +301,12 @@ class TestPromptDumpExcludesArtifacts(unittest.TestCase):
         self.assertNotIn("run_eval.py", prompt)
 
     def test_research_propose_prompt_also_excludes_artifacts(self):
-        files = {"main.py": "print('core')", "eval/run_eval.py": "print('x')"}
+        files = {"main.py": "print('core')", "eval/run_eval.py": "print('x')",
+                 "ADVANCEMENT_LOG.md": "- 2026-01-01: old"}
         prompt = build_propose_prompt(self.entry, files, "")
         self.assertIn("main.py", prompt)
         self.assertNotIn("run_eval.py", prompt)
+        self.assertNotIn("ADVANCEMENT_LOG.md", prompt)
 
 
 class TestIsTransientTpmCollision(unittest.TestCase):
@@ -320,6 +328,144 @@ class TestIsTransientTpmCollision(unittest.TestCase):
 
     def test_429_still_transient(self):
         self.assertTrue(_is_transient("429 rate limit exceeded"))
+
+
+class TestModelMigration(unittest.TestCase):
+    """The engine was dead for months because its hardcoded model was retired
+    by Groq for free-tier keys (llama-3.3-70b-versatile, shutdown 2026-08-16).
+    Pin the replacement and the request shape that goes with it."""
+
+    def test_model_is_the_supported_replacement(self):
+        self.assertEqual(MODEL, "openai/gpt-oss-120b")
+        self.assertNotEqual(MODEL, "llama-3.3-70b-versatile")
+
+    def test_request_uses_current_params(self):
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+
+        with unittest.mock.patch("groq_common.urllib.request.urlopen",
+                                 return_value=_Resp()) as m:
+            self.assertEqual(call_groq("key", "prompt", "system", max_tokens=123), "ok")
+        body = json.loads(m.call_args.args[0].data)
+        self.assertEqual(body["model"], MODEL)
+        self.assertEqual(body["max_completion_tokens"], 123)
+        self.assertNotIn("max_tokens", body)          # deprecated parameter
+        self.assertEqual(body["reasoning_effort"], "low")
+
+
+class TestRotationFailureHandling(unittest.TestCase):
+    """A failed pass must move the repo to the back of the queue; otherwise a
+    single persistently-failing repo stalls the daily rotation forever."""
+
+    TODAY = __import__("datetime").date(2026, 7, 19)
+
+    def test_recent_failed_attempt_loses_to_older_successful_review(self):
+        reg = [
+            {"full_name": "a/1", "created": "2026-07-01",
+             "last_reviewed": "2026-07-01", "last_attempt": "2026-07-18"},
+            {"full_name": "a/2", "created": "2026-07-02",
+             "last_reviewed": "2026-07-10", "last_attempt": "2026-07-10"},
+        ]
+        self.assertEqual(pick_due_repo(reg, self.TODAY)["full_name"], "a/2")
+
+    def test_last_attempt_falls_back_to_last_reviewed(self):
+        reg = [
+            {"full_name": "a/1", "created": "2026-07-01", "last_reviewed": "2026-07-01"},
+            {"full_name": "a/2", "created": "2026-07-02", "last_reviewed": "2026-07-10"},
+        ]
+        self.assertEqual(pick_due_repo(reg, self.TODAY)["full_name"], "a/1")
+
+
+class TestFetchRepoContextBudget(unittest.TestCase):
+    """research/ artifacts are never read back but accumulate in path order
+    and could crowd main.py out of the file/char budget; the engine-managed
+    logs must always be fetched so sanitize_log never loses history."""
+
+    def _fake_gh(self, tree, blobs):
+        def fake(method, path, token, body=None):
+            if path.endswith("/git/trees/main?recursive=1"):
+                return tree
+            sha = path.rsplit("/", 1)[-1]
+            return {"content": blobs.get(sha, "")}
+        return fake
+
+    def test_research_skipped_and_large_log_still_fetched(self):
+        tree = {"tree": [
+            {"type": "blob", "path": "research/bench_1.py", "sha": "r1", "size": 100},
+            {"type": "blob", "path": "main.py", "sha": "m1", "size": 100},
+            # bigger than MAX_FILE_BYTES (so the main loop skips it) but under
+            # MAX_LOG_BYTES (so the dedicated log fetch keeps it)
+            {"type": "blob", "path": "ADVANCEMENT_LOG.md", "sha": "l1", "size": 20_000},
+        ]}
+        blobs = {
+            "r1": base64.b64encode(b"print('bench')").decode(),
+            "m1": base64.b64encode(b"print('hi')").decode(),
+            "l1": base64.b64encode(b"- 2026-01-01: prior pass").decode(),
+        }
+        with unittest.mock.patch("advance_repo._gh",
+                                 side_effect=self._fake_gh(tree, blobs)):
+            files = advance_repo.fetch_repo_context("x/y", "tok")
+        self.assertIn("main.py", files)
+        self.assertNotIn("research/bench_1.py", files)
+        self.assertIn("ADVANCEMENT_LOG.md", files)
+
+    def test_long_log_trimmed_for_prompt(self):
+        log = "\n".join(f"- 2026-01-{i:02d}: entry" for i in range(1, 60))
+        trimmed = advance_repo._trim_log_for_prompt(log)
+        self.assertIn("omitted", trimmed)
+        self.assertLess(len(trimmed.splitlines()), len(log.splitlines()))
+
+
+class TestPushRedactsToken(unittest.TestCase):
+    def test_clone_failure_does_not_leak_pat(self):
+        token = "super-secret-pat"
+        repo_dir = tempfile.mkdtemp()
+
+        def fake_run(cmd, **kwargs):
+            raise subprocess.CalledProcessError(128, cmd)
+
+        with unittest.mock.patch(
+                "advance_repo.tempfile.TemporaryDirectory",
+                lambda: contextlib.nullcontext(repo_dir)), \
+             unittest.mock.patch("advance_repo.subprocess.run",
+                                 side_effect=fake_run):
+            with self.assertRaises(subprocess.CalledProcessError) as ctx:
+                advance_repo.push_advancement("x/y", {"main.py": "print(1)"},
+                                             token, 1, "summary")
+        self.assertNotIn(token, str(ctx.exception.cmd))
+
+
+class TestEvalHarnessPromptExcludesArtifacts(unittest.TestCase):
+    def test_propose_prompt_excludes_research_and_eval(self):
+        files = {"main.py": "print(1)",
+                 "research/bench.py": "print('AUTOSCOUT_RESEARCH_RESULT: {}')",
+                 "eval/run_eval.py": "print('AUTOSCOUT_EVAL_SCORE: {}')",
+                 "ADVANCEMENT_LOG.md": "- 2026-01-01: old",
+                 "RESEARCH.md": "### 2026-01-01 — pass 1 research"}
+        prompt = build_eval_propose_prompt(
+            {"full_name": "x/y", "name": "y", "topic": "t"}, files)
+        self.assertIn("main.py", prompt)
+        self.assertNotIn("research/bench.py", prompt)
+        self.assertNotIn("eval/run_eval.py", prompt)
+        self.assertNotIn("ADVANCEMENT_LOG.md", prompt)
+        self.assertNotIn("RESEARCH.md", prompt)
+
+
+class TestRecordFailure(unittest.TestCase):
+    def test_records_attempt_and_increments(self):
+        entry = {"full_name": "x/y", "consecutive_failures": 1}
+        with unittest.mock.patch("advance_repo.save_registry") as save:
+            advance_repo._record_failure(entry, [])
+        self.assertEqual(entry["consecutive_failures"], 2)
+        self.assertIsNotNone(entry["last_attempt"])
+        save.assert_called_once()
 
 
 if __name__ == "__main__":

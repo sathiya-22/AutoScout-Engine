@@ -26,7 +26,7 @@ reader can rerun it and check the claim rather than take it on faith.
 import json
 import re
 
-from verify import run_script_in_sandbox
+from verify import extract_marker_json, run_script_in_sandbox
 
 RESEARCH_LOG = "RESEARCH.md"
 RESULT_MARKER = "AUTOSCOUT_RESEARCH_RESULT:"
@@ -88,12 +88,17 @@ above — no other numeric claim. Be concise.
 
 
 CONTEXT_DUMP_EXCLUDE_PREFIXES = ("research/", "eval/")
+# The engine-managed logs ride along in `files` but are already presented in
+# their own dedicated template sections (and can grow large) — don't duplicate
+# them in the file dump, which would waste the 8K-TPM prompt budget.
+CONTEXT_DUMP_EXCLUDE_FILES = ("ADVANCEMENT_LOG.md", RESEARCH_LOG)
 
 
 def build_propose_prompt(entry: dict, files: dict[str, str], research_log: str) -> str:
     dump = "\n\n".join(f"----- FILE: {path} -----\n{content}"
                        for path, content in files.items()
-                       if not path.startswith(CONTEXT_DUMP_EXCLUDE_PREFIXES))
+                       if not path.startswith(CONTEXT_DUMP_EXCLUDE_PREFIXES)
+                       and path not in CONTEXT_DUMP_EXCLUDE_FILES)
     return PROPOSE_TEMPLATE.format(
         full_name=entry["full_name"],
         topic=entry.get("topic", entry["name"]),
@@ -128,13 +133,10 @@ def parse_research_proposal(raw: str) -> dict | None:
 
 
 def extract_result(stdout: str) -> dict | None:
-    for line in stdout.splitlines():
-        if line.startswith(RESULT_MARKER):
-            try:
-                return json.loads(line[len(RESULT_MARKER):].strip())
-            except json.JSONDecodeError:
-                return None
-    return None
+    """Thin wrapper so callers read naturally; the actual marker parsing lives
+    in verify.extract_marker_json, shared with eval_harness — one trusted
+    reader for every script-claimed number."""
+    return extract_marker_json(stdout, RESULT_MARKER)
 
 
 def _numbers_in(text: str) -> set[str]:
