@@ -458,5 +458,15 @@ class TestEvalHarnessPromptExcludesArtifacts(unittest.TestCase):
         self.assertNotIn("RESEARCH.md", prompt)
 
 
+class TestRecordFailure(unittest.TestCase):
+    def test_records_attempt_and_increments(self):
+        entry = {"full_name": "x/y", "consecutive_failures": 1}
+        with unittest.mock.patch("advance_repo.save_registry") as save:
+            advance_repo._record_failure(entry, [])
+        self.assertEqual(entry["consecutive_failures"], 2)
+        self.assertIsNotNone(entry["last_attempt"])
+        save.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

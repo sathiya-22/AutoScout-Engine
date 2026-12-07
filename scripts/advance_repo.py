@@ -104,6 +104,17 @@ def _abort(msg: str) -> None:
     raise PassAborted(msg)
 
 
+def _record_failure(entry: dict, registry: list[dict]) -> None:
+    """Mark this repo as attempted so pick_due_repo moves past it. Best-effort:
+    a registry write failure must not mask the original error."""
+    entry["last_attempt"] = date.today().isoformat()
+    entry["consecutive_failures"] = entry.get("consecutive_failures", 0) + 1
+    try:
+        save_registry(registry)
+    except Exception as e:
+        print(f"  WARN: could not persist failure record: {e}", file=sys.stderr)
+
+
 def _redact_token(text: str, token: str) -> str:
     """Keep the PAT out of exception messages / logs — the clone URL embeds
     it, and a CalledProcessError prints its command line."""
@@ -605,14 +616,18 @@ def main() -> None:
     except PassAborted as e:
         # Record the attempt so ONE bad repo can't stall the whole fleet: the
         # next run moves on, and this repo is retried after the rest rotate.
-        entry["last_attempt"] = date.today().isoformat()
-        entry["consecutive_failures"] = entry.get("consecutive_failures", 0) + 1
-        save_registry(registry)
+        _record_failure(entry, registry)
         print(f"ERROR: {e}", file=sys.stderr)
         print(f"  {full_name} marked attempted "
               f"({entry['consecutive_failures']} consecutive failure(s)); "
               f"the rotation moves on.", file=sys.stderr)
         sys.exit(1)
+    except Exception as e:
+        # Unexpected infra error (GitHub 5xx, disk, ...): still record the
+        # attempt so the rotation moves on, then surface the traceback.
+        _record_failure(entry, registry)
+        print(f"ERROR: unexpected failure: {e}", file=sys.stderr)
+        raise
 
     entry["advancement_passes"] = pass_num
     entry["last_reviewed"] = date.today().isoformat()
