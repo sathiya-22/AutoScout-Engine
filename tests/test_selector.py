@@ -200,6 +200,7 @@ class TestRunProductize(unittest.TestCase):
         self.assertEqual(entry["last_reviewed"], "2026-12-07")
 
     def test_high_readiness_marks_product_done(self):
+        # NOTE: pass a fresh dict (run_productize mutates the entry in place).
         files = {
             "pyproject.toml": "[project]\nname = 'x'\n",
             "requirements.txt": "pytest==8.0.0\n",
