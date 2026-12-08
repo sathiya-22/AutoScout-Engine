@@ -1,11 +1,12 @@
 # AutoScout-Engine
 
 The "engine" to [AutoScout-Lab](https://github.com/sathiya-22/AutoScout-Lab)'s
-"fuel." AutoScout-Lab generates a new agentic-AI prototype repo every day and
-gives each one small daily increments. This repo runs a separate, *deeper*
-pass: it researches what's currently happening around a repo's specific
-problem, then advances that repo toward it — a real upgrade, not just a
-small tweak.
+"fuel." AutoScout-Lab generates a new agentic-AI prototype repo every day.
+This repo runs a separate, *deeper* strategy: it scans the generated repos,
+finds the agent-based ones, picks the single technology with the most future
+growth (measured from the internet), and then builds that repo into a
+product-level system — one substantial, verified step per day — before moving
+on to the next winner.
 
 ## Why a separate repo, and why Groq
 
@@ -34,23 +35,30 @@ small tweak.
   verification, or that regresses the frozen eval score, is aborted rather
   than pushed.
 
-## How a cycle works
+## How a cycle works (default: productize)
 
 1. Sync the local repo registry against GitHub's actual repo list (adds any
    AutoScout-generated repo not yet tracked, drops any deleted).
-2. Pick the ONE repo most overdue for review — never-touched repos first
-   (oldest created), then oldest-last-touched (a completed review or a
-   recorded failed attempt both count as a touch).
-3. Fetch that repo's current files (capped to fit the model's token budget).
-4. Research signals specific to that repo's problem — targeted Hacker News
-   and GitHub searches (free, no Groq tokens spent) — so the model isn't
-   reasoning from training-data knowledge alone.
-5. Ask Groq's `openai/gpt-oss-120b` to combine that research with its
-   own knowledge and propose ONE substantial advancement — with explicit
-   guardrails against faking/stubbing out real functionality and against
-   inventing log history that didn't happen.
-6. Commit the change straight to that repo's `main`, and log it in that
-   repo's own `ADVANCEMENT_LOG.md`.
+2. Classify every repo as agent-based or not — keyword scoring over its
+   topic/name, free and API-free.
+3. Growth-score the agent repos from several free sources: GitHub momentum
+   (young matching repos by stars), Hacker News, Stack Overflow question
+   volume, and arXiv paper counts. Scores are cached for 7 days and only the
+   next batch is researched per run, so a growing fleet doesn't blow the API
+   rate limits or the CI time budget.
+4. Pick the highest-growth agent repo that isn't already product-level. While
+   one is selected the engine is all-in on it — no re-ranking, no scanning.
+5. Compute a deterministic product-readiness report (packaging, deps, README,
+   tests, CI, license, CLI, logging, config, error handling, Docker).
+6. Ask Groq's `openai/gpt-oss-120b` for ONE next step that most raises
+   readiness, and implement it — with the same anti-stubbing guardrails and
+   sandbox verification as before.
+7. Push to that repo's `main` and record the step in its `PRODUCT_PLAN.md`.
+8. When readiness reaches 80/100 (or the pass cap is hit), mark it
+   product-level and select the next winner on the following run.
+
+Legacy mode: set `AUTOSCOUT_MODE=advance` to restore the old round-robin
+"advance the most-overdue repo" pass.
 
 ## Setup
 
@@ -62,15 +70,20 @@ else):
 - `GROQ_API_KEY` — a free key from [console.groq.com](https://console.groq.com)
   (sign up, go to API Keys, create one — no credit card needed)
 - `GROQ_RESEARCH_API_KEY` — *(optional)* a second free key. Enables the
-  research-benchmark and eval-harness stages; without it those stages are
-  skipped and the core advancement pass still runs.
+  eval-harness stage; without it that stage is skipped and the core
+  productization pass still runs.
+
+Modes: `AUTOSCOUT_MODE=productize` (default) selects and productizes the
+highest-growth agent repo; `AUTOSCOUT_MODE=advance` runs the legacy
+round-robin advancement pass.
 
 ## State
 
 [`state/registry.jsonl`](state/registry.jsonl) tracks every repo this engine
-knows about, when it last reviewed each one, and — for repos whose pass
-aborted — the last attempt and consecutive-failure count that keep the
-rotation moving. It's independent from AutoScout-Lab's own
+knows about: whether it's agent-based, its cached growth score and the signals
+behind it, whether it's the selected target, its productization pass count and
+readiness, and — for repos whose pass aborted — the last attempt and
+consecutive-failure count. It's independent from AutoScout-Lab's own
 `repos/registry.jsonl` — same discovery method (GitHub repos whose
 description starts with `AutoScout AI-generated prototype:`), kept separate
 on purpose so neither system depends on the other's internals.

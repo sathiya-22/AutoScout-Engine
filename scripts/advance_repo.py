@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""AutoScout-Engine: deep advancement pass.
+"""AutoScout-Engine: deep advancement + productization.
 
-Each run picks the ONE repo most overdue for review, researches what's
-currently happening around that repo's SPECIFIC problem (targeted HN +
-GitHub searches — free, no Groq tokens spent), and asks Groq's
-openai/gpt-oss-120b to combine that research with its own knowledge to
-propose and directly implement ONE substantial advancement. Commits straight
-to the repo's main and logs it in that repo's own ADVANCEMENT_LOG.md.
+Default mode (`AUTOSCOUT_MODE=productize`, the default): selector.pick_target
+chooses the ONE agent-based repo with the most measured future growth
+(GitHub momentum + Hacker News + Stack Overflow + arXiv, cached), and
+productize.run_productize drives that repo toward a product-level system one
+substantial step per run, tracking a deterministic readiness checklist in the
+repo's PRODUCT_PLAN.md. When it's product-level, the next winner is selected.
+
+Legacy mode (`AUTOSCOUT_MODE=advance`): each run picks the ONE repo most
+overdue for review, researches what's currently happening around that repo's
+SPECIFIC problem (targeted HN + GitHub searches — free, no Groq tokens
+spent), and asks Groq's openai/gpt-oss-120b to combine that research with its
+own knowledge to propose and directly implement ONE substantial advancement.
+Commits straight to the repo's main and logs it in its ADVANCEMENT_LOG.md.
 
 Runs daily. The model is a reasoning model on a free-tier 8K-TPM budget, so
 the context caps below are deliberately tight and reasoning_effort is pinned
@@ -37,6 +44,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import eval_harness
+import selector
 from digest import update_section
 from groq_common import MODEL, broken_python_files, call_groq, parse_sections
 from registry import pick_due_repo, save_registry, sync_registry
@@ -504,6 +512,25 @@ def main() -> None:
 
     if not registry:
         print("No repos to advance yet.")
+        return
+
+    # Default mode: select the highest-growth agent repo and productize it.
+    # Set AUTOSCOUT_MODE=advance for the legacy round-robin advancement pass.
+    mode = os.environ.get("AUTOSCOUT_MODE", "productize").strip().lower()
+    if mode == "productize":
+        target = selector.pick_target(registry, gh_token)
+        if target is None:
+            print("No agent-based repo scored yet — nothing to productize.")
+            save_registry(registry)
+            return
+        save_registry(registry)  # persist scores + selection before the long pass
+        print(f"Selected  : {target['full_name']}  "
+              f"(growth {target.get('growth_score')}, "
+              f"agent score {target.get('agent_score')})")
+        print(f"Growth    : {target.get('growth_detail') or '(no signals)'}")
+        import productize
+        productize.run_productize(registry, target, gh_token, groq_key,
+                                  research_key)
         return
 
     entry = pick_due_repo(registry)
