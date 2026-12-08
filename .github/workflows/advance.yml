@@ -28,12 +28,20 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Sync registry from GitHub
+        # state/registry.jsonl can be stale relative to AutoScout-Lab's actual
+        # repo list (a repo added there, or one deleted). Re-sync with the
+        # PAT so selection sees the real fleet before it scores anything.
+        env:
+          SCOUT_PAT: ${{ secrets.SCOUT_PAT }}
+        run: python scripts/registry.py sync
+
       - name: Advance one due repo by one deep increment
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           SCOUT_PAT: ${{ secrets.SCOUT_PAT }}
-          # Optional: enables the research-benchmark and eval-harness stages.
-          # Without it those stages are skipped; the core pass still runs.
+          # Optional: enables the eval-harness stage. Without it that stage is
+          # skipped; the core productization pass still runs.
           GROQ_RESEARCH_API_KEY: ${{ secrets.GROQ_RESEARCH_API_KEY }}
         run: python scripts/advance_repo.py
 
