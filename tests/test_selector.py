@@ -162,5 +162,65 @@ class TestProductizePrompt(unittest.TestCase):
         self.assertNotIn("ADVANCEMENT_LOG.md", prompt)
 
 
+class TestRunProductize(unittest.TestCase):
+    """End-to-end productization pass with the network/model/push mocked."""
+
+    def _run(self, files, edited, entry, raw):
+        reg = [entry]
+        with unittest.mock.patch("productize.fetch_repo_context",
+                                 return_value=dict(files)), \
+             unittest.mock.patch("productize.call_groq", return_value=raw), \
+             unittest.mock.patch("productize.verify_with_retries",
+                                 return_value=(dict(edited), "ok")), \
+             unittest.mock.patch("productize.push_advancement") as push, \
+             unittest.mock.patch("productize.save_registry"):
+            productize.run_productize(reg, entry, "tok", "key", "",
+                                      today="2026-12-07")
+        return push
+
+    def test_full_pass_pushes_code_and_plan(self):
+        files = {"main.py": "print('hi')\n", "README.md": "# x\n"}
+        edited = {"main.py": "print('hello world')\n",
+                  selector.PRODUCT_PLAN: "# Product Plan\n\n## Log\n"
+                                         "- 2026-12-07: added a greeting"}
+        raw = ("=== main.py ===\nprint('hello world')\n\n"
+               "=== PRODUCT_PLAN.md ===\n# Product Plan\n\n## Log\n"
+               "- 2026-12-07: added a greeting")
+        entry = {"full_name": "x/y", "name": "y", "topic": "agent memory",
+                 "growth_score": 50.0, "growth_detail": "5 young repos",
+                 "product_passes": 0, "selected": True}
+        push = self._run(files, edited, entry, raw)
+        pushed = push.call_args.args[1]
+        self.assertIn("main.py", pushed)
+        self.assertIn(selector.PRODUCT_PLAN, pushed)
+        self.assertIn("added a greeting", pushed[selector.PRODUCT_PLAN])
+        self.assertIn("## Checklist", pushed[selector.PRODUCT_PLAN])
+        self.assertEqual(push.call_args.args[4], "added a greeting")
+        self.assertEqual(entry["product_passes"], 1)
+        self.assertEqual(entry["last_reviewed"], "2026-12-07")
+
+    def test_high_readiness_marks_product_done(self):
+        files = {
+            "pyproject.toml": "[project]\nname = 'x'\n",
+            "requirements.txt": "pytest==8.0.0\n",
+            "README.md": ("# x\n\nInstall: pip install x\n\nUsage: `x.run()`\n" * 6),
+            "test_x.py": "def test_x():\n    assert True\n",
+            ".github/workflows/ci.yml": "on: push\n",
+            "LICENSE": "MIT\n",
+            "main.py": ("import argparse, logging, os\n"
+                        "logger = logging.getLogger(__name__)\n"
+                        "try:\n    x = 1\nexcept Exception:\n    raise\n"),
+            "Dockerfile": "FROM python:3.11\n",
+        }
+        edited = {"README.md": files["README.md"] + "\nMore docs.\n"}
+        raw = f"=== README.md ===\n{edited['README.md']}"
+        entry = {"full_name": "x/y", "name": "y", "topic": "agent memory",
+                 "growth_score": 50.0, "growth_detail": "d",
+                 "product_passes": 0, "selected": True}
+        self._run(files, edited, entry, raw)
+        self.assertTrue(entry["product_done"])
+        self.assertFalse(entry["selected"])
+
+
 if __name__ == "__main__":
     unittest.main()
